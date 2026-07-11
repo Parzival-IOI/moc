@@ -62,6 +62,23 @@ replacing it:
   falls outside the seed-term coverage that run) simply keeps its last
   known state — nothing is deleted on the theory that it's gone missing.
 
+### Telegram progress notifications
+
+Both `search_sync_flow` and `detail_sync_flow` send Telegram messages if
+`TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` are set in `.env` (skipped
+silently, never fails the flow, if either is unset):
+
+- **`search_sync_flow`**: a config summary at start (seed terms, page
+  limit, rate limit); a summary each time a seed term finishes (that
+  term's total record count, new/updated/unchanged, an updated ETA for the
+  remaining terms); an hourly heartbeat in between if a single term takes
+  longer than that; and a final summary when the whole sweep completes.
+- **`detail_sync_flow`**: a start summary (how many companies are pending
+  detail); an hourly summary (processed/total, created/updated/unchanged/
+  errors, ETA); and a final completion summary.
+
+Notification cadence is `MOC_NOTIFY_INTERVAL_SECONDS` (default 3600 = 1h).
+
 ## Scheduling the quarterly run
 
 ```bash
@@ -90,9 +107,11 @@ See `src/moc_registry/schema.sql` for the full DDL.
 
 - The search endpoint (`POST /front/public/search/entity`) requires a
   non-trivial `txt_search` and has no confirmed "list everything" query, so
-  the search sweep iterates a seed-term list (`MOC_SEARCH_PAGE_LIMIT` /
-  `search_seed_terms` in `config.py`, default `0-9a-z`). If registry
-  coverage looks incomplete, widen this list.
+  the search sweep iterates a seed-term list (`search_seed_terms` in
+  `config.py`, default digits `0-9` — near-exhaustive on their own since
+  they match numeric `single_id` substrings; the `a-z` letter sweep was
+  dropped after confirming it found no new companies). If registry
+  coverage ever looks incomplete, widen this list.
 - The detail endpoint (`GET /front/public/search/{company_id}`) is called
   with the source Mongo `_id` (stored as `companies.source_id`), not
   `single_id` — confirmed against the live API.

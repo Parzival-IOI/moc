@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,6 +30,9 @@ _load_dotenv(PROJECT_ROOT / ".env")
 class Settings:
     db_path: Path = field(
         default_factory=lambda: PROJECT_ROOT / os.environ.get("MOC_DB_PATH", "data/moc.db")
+    )
+    log_path: Path = field(
+        default_factory=lambda: PROJECT_ROOT / os.environ.get("MOC_LOG_PATH", "data/moc_registry.log")
     )
     api_base_url: str = field(
         default_factory=lambda: os.environ.get(
@@ -58,15 +62,38 @@ class Settings:
     )
     # Seed terms swept against `txt_search` to discover the full company
     # roster, since the search endpoint has no confirmed "list everything"
-    # query. Covers digits and letters, plus a couple of multi-digit terms
-    # ("000", "50") to catch companies matched by numeric substrings in
-    # their name/ID that single digits alone might miss; adjust if coverage
-    # looks incomplete (compare sum of per-term pagination.total against
-    # the registry size).
+    # query. Digit terms alone are already near-exhaustive (they match
+    # against numeric single_id substrings); the a-z letter sweep was
+    # dropped after confirming it turned up no new companies. Adjust if
+    # coverage ever looks incomplete (compare sum of per-term
+    # pagination.total against the registry size).
     search_seed_terms: tuple[str, ...] = field(
-        default_factory=lambda: tuple("0123456789abcdefghijklmnopqrstuvwxyz")
+        default_factory=lambda: tuple("0123456789")
     )
     user_agent: str = "moc-registry-fetcher/0.1 (+quarterly business registration sync)"
 
+    # How often (seconds) long-running flows send a Telegram progress
+    # summary. Default 1 hour.
+    notify_interval_seconds: float = field(
+        default_factory=lambda: float(os.environ.get("MOC_NOTIFY_INTERVAL_SECONDS", "3600"))
+    )
+    telegram_bot_token: str | None = field(
+        default_factory=lambda: os.environ.get("TELEGRAM_BOT_TOKEN") or None
+    )
+    telegram_chat_id: str | None = field(
+        default_factory=lambda: os.environ.get("TELEGRAM_CHAT_ID") or None
+    )
+
 
 settings = Settings()
+
+
+def configure_file_logging(log_path: Path | None = None) -> None:
+    """Mirrors flow/task logs (Prefect's run loggers propagate to the root
+    logger by default) plus this package's own logging to a file, so
+    output survives past the terminal a run happened to be started in."""
+    path = log_path or settings.log_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handler = logging.FileHandler(path)
+    handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)-7s | %(name)s - %(message)s"))
+    logging.getLogger().addHandler(handler)
