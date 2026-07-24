@@ -60,15 +60,18 @@ class Settings:
     detail_stale_days: int = field(
         default_factory=lambda: int(os.environ.get("MOC_DETAIL_STALE_DAYS", "90"))
     )
-    # Seed terms swept against `txt_search` to discover the full company
-    # roster, since the search endpoint has no confirmed "list everything"
-    # query. Digit terms alone are already near-exhaustive (they match
-    # against numeric single_id substrings); the a-z letter sweep was
-    # dropped after confirming it turned up no new companies. Adjust if
-    # coverage ever looks incomplete (compare sum of per-term
-    # pagination.total against the registry size).
-    search_seed_terms: tuple[str, ...] = field(
-        default_factory=lambda: tuple("0123456789")
+    # Register (company_type) codes swept with an empty `txt_search` to
+    # discover the full company roster. Confirmed against the live API
+    # that company_type + empty txt_search paginates cleanly through the
+    # full result set for a type (no "list everything" limitation) --
+    # this replaced an earlier approach that swept digits 0-9 against
+    # txt_search, which worked but wasted requests (each digit re-matched
+    # overlapping id substrings across all types) and made coverage of
+    # small registers depend on incidental digit matches rather than being
+    # guaranteed. See form.html's company_type <select> for the source of
+    # these codes.
+    search_company_types: tuple[str, ...] = field(
+        default_factory=lambda: ("INCORP", "SOLE_PROP", "GENE_PARNER", "FORIEGN")
     )
     user_agent: str = "moc-registry-fetcher/0.1 (+quarterly business registration sync)"
 

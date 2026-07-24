@@ -28,10 +28,10 @@ def _ensure_success(payload: dict[str, Any], context: str) -> dict[str, Any]:
 
 
 @task(retries=2, retry_delay_seconds=15, tags=["moc-api"])
-def fetch_search_page(txt_search: str, page: int, limit: int) -> dict[str, Any]:
+def fetch_search_page(company_type: str, page: int, limit: int) -> dict[str, Any]:
     with MocApiClient() as client:
-        payload = client.search(txt_search=txt_search, page=page, limit=limit)
-    return _ensure_success(payload, f"search(txt_search={txt_search!r}, page={page})")
+        payload = client.search(txt_search="", page=page, limit=limit, company_type=company_type)
+    return _ensure_success(payload, f"search(company_type={company_type!r}, page={page})")
 
 
 @task
@@ -60,15 +60,16 @@ def upsert_company_detail_result(payload: dict[str, Any], fetch_run_id: int) -> 
 
 
 @flow(name="moc-search-sync")
-def search_sync_flow(fetch_run_id: int, seed_terms: tuple[str, ...] | None = None) -> dict[str, int]:
-    """Sweeps a configurable set of `txt_search` seed terms (default:
-    digits 0-9) since the search endpoint has no confirmed "list
-    everything" query. Dedupes naturally via the single_id primary key.
-    Sends Telegram progress notifications: a config summary at start, a
-    summary each time a seed term finishes, and an hourly heartbeat in
-    between (MOC_NOTIFY_INTERVAL_SECONDS)."""
+def search_sync_flow(fetch_run_id: int, company_types: tuple[str, ...] | None = None) -> dict[str, int]:
+    """Sweeps a configurable set of `company_type` registers (default:
+    INCORP/SOLE_PROP/GENE_PARNER/FORIEGN) with an empty `txt_search`,
+    since company_type + empty txt_search paginates cleanly through a
+    register's full result set. Dedupes naturally via the single_id
+    primary key. Sends Telegram progress notifications: a config summary
+    at start, a summary each time a register finishes, and an hourly
+    heartbeat in between (MOC_NOTIFY_INTERVAL_SECONDS)."""
     logger = get_run_logger()
-    terms = seed_terms or settings.search_seed_terms
+    types = company_types or settings.search_company_types
     totals = {"created": 0, "updated": 0, "unchanged": 0, "pages": 0}
 
     run_start = time.monotonic()
@@ -77,18 +78,18 @@ def search_sync_flow(fetch_run_id: int, seed_terms: tuple[str, ...] | None = Non
     send_telegram_message(
         "\U0001f50d <b>search_sync_flow started</b>\n"
         f"fetch_run_id: <code>{fetch_run_id}</code>\n"
-        f"seed terms (<code>{len(terms)}</code>): {', '.join(terms)}\n"
+        f"registers (<code>{len(types)}</code>): {', '.join(types)}\n"
         f"page limit: <code>{settings.search_page_limit}</code>\n"
         f"rate limit: <code>{settings.rate_limit_per_second}</code> req/s"
     )
 
-    for term_index, term in enumerate(terms, start=1):
-        term_start = time.monotonic()
-        term_totals = {"created": 0, "updated": 0, "unchanged": 0}
-        term_total_records = 0
+    for type_index, company_type in enumerate(types, start=1):
+        type_start = time.monotonic()
+        type_totals = {"created": 0, "updated": 0, "unchanged": 0}
+        type_total_records = 0
         page = 1
         while True:
-            payload = fetch_search_page(term, page, settings.search_page_limit)
+            payload = fetch_search_page(company_type, page, settings.search_page_limit)
             data = payload.get("data") or {}
             companies = data.get("companies", [])
             if not companies:
@@ -97,15 +98,15 @@ def search_sync_flow(fetch_run_id: int, seed_terms: tuple[str, ...] | None = Non
             counts = upsert_search_page(payload, fetch_run_id)
             for key in ("created", "updated", "unchanged"):
                 totals[key] += counts[key]
-                term_totals[key] += counts[key]
+                type_totals[key] += counts[key]
             totals["pages"] += 1
 
             pagination = data.get("pagination") or {}
-            term_total_records = pagination.get("total", 0)
+            type_total_records = pagination.get("total", 0)
             fetched_so_far = page * settings.search_page_limit
             logger.info(
-                "search term=%r page=%d fetched~%d/%d new=%d updated=%d unchanged=%d",
-                term, page, min(fetched_so_far, term_total_records), term_total_records,
+                "search company_type=%r page=%d fetched~%d/%d new=%d updated=%d unchanged=%d",
+                company_type, page, min(fetched_so_far, type_total_records), type_total_records,
                 counts["created"], counts["updated"], counts["unchanged"],
             )
 
@@ -114,30 +115,30 @@ def search_sync_flow(fetch_run_id: int, seed_terms: tuple[str, ...] | None = Non
                 send_telegram_message(
                     "⏱ <b>search_sync_flow hourly summary</b>\n"
                     f"elapsed: <code>{format_duration(now - run_start)}</code>\n"
-                    f"current term: {term!r} (page <code>{page}</code>, term <code>{term_index}</code>/<code>{len(terms)}</code>)\n"
+                    f"current register: {company_type!r} (page <code>{page}</code>, register <code>{type_index}</code>/<code>{len(types)}</code>)\n"
                     f"cumulative -> created: <code>{totals['created']}</code>, updated: <code>{totals['updated']}</code>, "
                     f"unchanged: <code>{totals['unchanged']}</code>\n"
                     f"pages fetched: <code>{totals['pages']}</code>"
                 )
                 last_notify = now
 
-            if fetched_so_far >= term_total_records:
+            if fetched_so_far >= type_total_records:
                 break
             page += 1
 
-        term_elapsed = time.monotonic() - term_start
-        avg_term_seconds = (time.monotonic() - run_start) / term_index
-        remaining_terms = len(terms) - term_index
-        eta_seconds = avg_term_seconds * remaining_terms
+        type_elapsed = time.monotonic() - type_start
+        avg_type_seconds = (time.monotonic() - run_start) / type_index
+        remaining_types = len(types) - type_index
+        eta_seconds = avg_type_seconds * remaining_types
         send_telegram_message(
-            f"✅ <b>search term {term!r} finished</b> (<code>{term_index}</code>/<code>{len(terms)}</code>)\n"
-            f"records for this term: <code>{term_total_records}</code>\n"
-            f"term totals -> created: <code>{term_totals['created']}</code>, updated: <code>{term_totals['updated']}</code>, "
-            f"unchanged: <code>{term_totals['unchanged']}</code>\n"
-            f"term took: <code>{format_duration(term_elapsed)}</code>\n"
+            f"✅ <b>register {company_type!r} finished</b> (<code>{type_index}</code>/<code>{len(types)}</code>)\n"
+            f"records for this register: <code>{type_total_records}</code>\n"
+            f"register totals -> created: <code>{type_totals['created']}</code>, updated: <code>{type_totals['updated']}</code>, "
+            f"unchanged: <code>{type_totals['unchanged']}</code>\n"
+            f"register took: <code>{format_duration(type_elapsed)}</code>\n"
             f"cumulative -> created: <code>{totals['created']}</code>, updated: <code>{totals['updated']}</code>, "
             f"unchanged: <code>{totals['unchanged']}</code>\n"
-            f"remaining terms: <code>{remaining_terms}</code>, est. time remaining: <code>{format_duration(eta_seconds)}</code>"
+            f"remaining registers: <code>{remaining_types}</code>, est. time remaining: <code>{format_duration(eta_seconds)}</code>"
         )
 
     send_telegram_message(
