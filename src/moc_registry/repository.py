@@ -10,9 +10,10 @@ Two entry points mirror the two API endpoints:
 from __future__ import annotations
 
 import json
-import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
+
+import psycopg
 
 TRACKED_COMPANY_FIELDS = [
     "name_en",
@@ -73,18 +74,23 @@ def _stringify(value: Any) -> str | None:
     return None if value is None else str(value)
 
 
+def _blank_to_none(value: Any) -> Any:
+    """For numeric columns, where PostgreSQL rejects an empty string."""
+    return None if value == "" else value
+
+
 def _bool_to_int(value: Any) -> int | None:
     return None if value is None else int(bool(value))
 
 
-def _get_company(conn: sqlite3.Connection, single_id: str) -> sqlite3.Row | None:
+def _get_company(conn: psycopg.Connection, single_id: str) -> dict[str, Any] | None:
     return conn.execute(
-        "SELECT * FROM companies WHERE single_id = ?", (single_id,)
+        "SELECT * FROM companies WHERE single_id = %s", (single_id,)
     ).fetchone()
 
 
 def _coalesce_with_existing(
-    values: dict[str, Any], existing: sqlite3.Row, skip_keys: set[str]
+    values: dict[str, Any], existing: dict[str, Any], skip_keys: set[str]
 ) -> dict[str, Any]:
     """Merge semantics for a quarterly re-scrape: if this fetch came back
     with a null/empty value for a field that already has a known non-empty
@@ -106,7 +112,7 @@ def _coalesce_with_existing(
 
 
 def _record_history(
-    conn: sqlite3.Connection,
+    conn: psycopg.Connection,
     single_id: str,
     fetch_run_id: int | None,
     field_name: str,
@@ -116,13 +122,13 @@ def _record_history(
     conn.execute(
         """INSERT INTO company_history
            (single_id, fetch_run_id, field_name, old_value, new_value, changed_at)
-           VALUES (?, ?, ?, ?, ?, ?)""",
+           VALUES (%s, %s, %s, %s, %s, %s)""",
         (single_id, fetch_run_id, field_name, _stringify(old_value), _stringify(new_value), _iso_now()),
     )
 
 
 def _upsert_company_row(
-    conn: sqlite3.Connection,
+    conn: psycopg.Connection,
     single_id: str,
     values: dict[str, Any],
     raw_json_col: str,
@@ -148,7 +154,7 @@ def _upsert_company_row(
         columns.setdefault("detail_fetched", 0)
         cols = list(columns.keys())
         conn.execute(
-            f"INSERT INTO companies ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
+            f"INSERT INTO companies ({','.join(cols)}) VALUES ({','.join('%s' for _ in cols)})",
             [columns[c] for c in cols],
         )
         return "created"
@@ -169,16 +175,16 @@ def _upsert_company_row(
     if changed:
         update_values["last_changed_at"] = now
 
-    set_clause = ", ".join(f"{col} = ?" for col in update_values)
+    set_clause = ", ".join(f"{col} = %s" for col in update_values)
     conn.execute(
-        f"UPDATE companies SET {set_clause} WHERE single_id = ?",
+        f"UPDATE companies SET {set_clause} WHERE single_id = %s",
         [*update_values.values(), single_id],
     )
     return "updated" if changed else "unchanged"
 
 
 def upsert_company_from_search(
-    conn: sqlite3.Connection, company: dict[str, Any], fetch_run_id: int | None
+    conn: psycopg.Connection, company: dict[str, Any], fetch_run_id: int | None
 ) -> str:
     single_id = company["single_id"]
     addr = company.get("address") or {}
@@ -216,8 +222,8 @@ def upsert_company_from_search(
         "street_number": addr.get("street_number"),
         "postcode": addr.get("postcode"),
         "foreign_address": addr.get("foreign_address"),
-        "latitude": addr.get("latitude"),
-        "longitude": addr.get("longitude"),
+        "latitude": _blank_to_none(addr.get("latitude")),
+        "longitude": _blank_to_none(addr.get("longitude")),
     }
     return _upsert_company_row(
         conn,
@@ -231,7 +237,7 @@ def upsert_company_from_search(
 
 
 def upsert_company_detail(
-    conn: sqlite3.Connection, detail: dict[str, Any], fetch_run_id: int | None
+    conn: psycopg.Connection, detail: dict[str, Any], fetch_run_id: int | None
 ) -> str:
     single_id = detail["single_id"]
     addr = detail.get("address") or {}
@@ -270,15 +276,15 @@ def upsert_company_detail(
         "street_number": addr.get("street_number"),
         "postcode": addr.get("postcode"),
         "foreign_address": addr.get("foreign_address"),
-        "latitude": addr.get("latitude"),
-        "longitude": addr.get("longitude"),
+        "latitude": _blank_to_none(addr.get("latitude")),
+        "longitude": _blank_to_none(addr.get("longitude")),
         "contact_email": contact.get("email"),
         "contact_phone": contact.get("phone"),
         "contact_mobile_phone": contact.get("mobile_phone"),
-        "employee_total": employee.get("total"),
-        "employee_female": employee.get("female"),
-        "employee_total_foreigner": employee.get("total_foreigner"),
-        "employee_female_foreigner": employee.get("female_foreigner"),
+        "employee_total": _blank_to_none(employee.get("total")),
+        "employee_female": _blank_to_none(employee.get("female")),
+        "employee_total_foreigner": _blank_to_none(employee.get("total_foreigner")),
+        "employee_female_foreigner": _blank_to_none(employee.get("female_foreigner")),
         "detail_fetched": 1,
         "last_detail_synced_at": now,
     }
@@ -320,7 +326,7 @@ def _director_record(d: dict[str, Any]) -> dict[str, Any]:
 
 
 def sync_directors(
-    conn: sqlite3.Connection, single_id: str, directors: list[dict[str, Any]], fetch_run_id: int | None
+    conn: psycopg.Connection, single_id: str, directors: list[dict[str, Any]], fetch_run_id: int | None
 ) -> None:
     """SCD2 sync: matches directors within a company by
     (first_name_en, last_name_en, type_code) since the API assigns no
@@ -328,7 +334,7 @@ def sync_directors(
     ones, leaves unchanged ones untouched."""
     now = _iso_now()
     current_rows = conn.execute(
-        "SELECT * FROM company_directors WHERE single_id = ? AND is_current = 1",
+        "SELECT * FROM company_directors WHERE single_id = %s AND is_current = 1",
         (single_id,),
     ).fetchall()
     current_by_key = {
@@ -350,27 +356,27 @@ def sync_directors(
 
         if existing is not None:
             conn.execute(
-                "UPDATE company_directors SET is_current = 0, valid_to = ? WHERE id = ?",
+                "UPDATE company_directors SET is_current = 0, valid_to = %s WHERE id = %s",
                 (now, existing["id"]),
             )
 
         cols = [*record.keys(), "single_id", "valid_from", "is_current", "fetch_run_id"]
         vals = [*record.values(), single_id, now, 1, fetch_run_id]
         conn.execute(
-            f"INSERT INTO company_directors ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
+            f"INSERT INTO company_directors ({','.join(cols)}) VALUES ({','.join('%s' for _ in cols)})",
             vals,
         )
 
     for key, row in current_by_key.items():
         if key not in seen_keys:
             conn.execute(
-                "UPDATE company_directors SET is_current = 0, valid_to = ? WHERE id = ?",
+                "UPDATE company_directors SET is_current = 0, valid_to = %s WHERE id = %s",
                 (now, row["id"]),
             )
 
 
 def sync_business_activities(
-    conn: sqlite3.Connection,
+    conn: psycopg.Connection,
     single_id: str,
     activities: list[dict[str, Any]],
     fetch_run_id: int | None,
@@ -379,7 +385,7 @@ def sync_business_activities(
     (business_objective_code, business_activity_code)."""
     now = _iso_now()
     current_rows = conn.execute(
-        "SELECT * FROM company_business_activities WHERE single_id = ? AND is_current = 1",
+        "SELECT * FROM company_business_activities WHERE single_id = %s AND is_current = 1",
         (single_id,),
     ).fetchall()
     current_by_key = {
@@ -408,56 +414,56 @@ def sync_business_activities(
 
         if existing is not None:
             conn.execute(
-                "UPDATE company_business_activities SET is_current = 0, valid_to = ? WHERE id = ?",
+                "UPDATE company_business_activities SET is_current = 0, valid_to = %s WHERE id = %s",
                 (now, existing["id"]),
             )
 
         cols = [*record.keys(), "single_id", "valid_from", "is_current", "fetch_run_id"]
         vals = [*record.values(), single_id, now, 1, fetch_run_id]
         conn.execute(
-            f"INSERT INTO company_business_activities ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
+            f"INSERT INTO company_business_activities ({','.join(cols)}) VALUES ({','.join('%s' for _ in cols)})",
             vals,
         )
 
     for key, row in current_by_key.items():
         if key not in seen_keys:
             conn.execute(
-                "UPDATE company_business_activities SET is_current = 0, valid_to = ? WHERE id = ?",
+                "UPDATE company_business_activities SET is_current = 0, valid_to = %s WHERE id = %s",
                 (now, row["id"]),
             )
 
 
-def start_fetch_run(conn: sqlite3.Connection, params: dict[str, Any]) -> int:
+def start_fetch_run(conn: psycopg.Connection, params: dict[str, Any]) -> int:
     cur = conn.execute(
-        "INSERT INTO fetch_runs (started_at, status, params_json) VALUES (?, 'running', ?)",
+        "INSERT INTO fetch_runs (started_at, status, params_json) VALUES (%s, 'running', %s) RETURNING id",
         (_iso_now(), json.dumps(params)),
     )
-    return cur.lastrowid  # type: ignore[return-value]
+    return cur.fetchone()["id"]
 
 
-def finish_fetch_run(conn: sqlite3.Connection, fetch_run_id: int, status: str, **counters: Any) -> None:
+def finish_fetch_run(conn: psycopg.Connection, fetch_run_id: int, status: str, **counters: Any) -> None:
     fields = {"finished_at": _iso_now(), "status": status, **counters}
-    set_clause = ", ".join(f"{col} = ?" for col in fields)
+    set_clause = ", ".join(f"{col} = %s" for col in fields)
     conn.execute(
-        f"UPDATE fetch_runs SET {set_clause} WHERE id = ?",
+        f"UPDATE fetch_runs SET {set_clause} WHERE id = %s",
         [*fields.values(), fetch_run_id],
     )
 
 
 def companies_needing_detail(
-    conn: sqlite3.Connection, stale_days: int, limit: int | None = None
+    conn: psycopg.Connection, stale_days: int, limit: int | None = None
 ) -> list[tuple[str, str]]:
     """Returns (single_id, source_id) pairs for companies whose detail has
     never been fetched, or was fetched more than `stale_days` ago."""
     cutoff = (datetime.now(timezone.utc) - timedelta(days=stale_days)).isoformat(timespec="seconds")
     query = (
         "SELECT single_id, source_id FROM companies "
-        "WHERE detail_fetched = 0 OR last_detail_synced_at IS NULL OR last_detail_synced_at < ? "
+        "WHERE detail_fetched = 0 OR last_detail_synced_at IS NULL OR last_detail_synced_at < %s "
         "ORDER BY last_detail_synced_at IS NOT NULL, last_detail_synced_at"
     )
     params: list[Any] = [cutoff]
     if limit:
-        query += " LIMIT ?"
+        query += " LIMIT %s"
         params.append(limit)
     rows = conn.execute(query, params).fetchall()
     return [(row["single_id"], row["source_id"]) for row in rows]

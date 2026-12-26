@@ -1,18 +1,19 @@
-"""Read-only cached loaders for the MOC registry SQLite database."""
+"""Read-only cached loaders for the MOC registry PostgreSQL database."""
 
 from __future__ import annotations
-
-import sqlite3
-from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
-DB_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "moc.db"
+from moc_registry.db import connect
 
 
-def _connect() -> sqlite3.Connection:
-    return sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+def _query(sql: str) -> pd.DataFrame:
+    with connect() as con:
+        con.read_only = True
+        cur = con.execute(sql)
+        columns = [c.name for c in cur.description]
+        return pd.DataFrame.from_records(cur.fetchall(), columns=columns, coerce_float=True)
 
 
 @st.cache_data(show_spinner="Loading companies...")
@@ -29,8 +30,7 @@ def load_companies_slim() -> pd.DataFrame:
         employee_total, employee_female,
         employee_total_foreigner, employee_female_foreigner
     """
-    with _connect() as con:
-        df = pd.read_sql_query(f"SELECT {cols} FROM companies", con)
+    df = _query(f"SELECT {cols} FROM companies")
     df["reg_date"] = pd.to_datetime(df["reg_date"], errors="coerce")
     df["submitted_date"] = pd.to_datetime(df["submitted_date"], errors="coerce")
     return df
@@ -43,10 +43,7 @@ def load_directors_slim() -> pd.DataFrame:
         type_code, is_board_director, country_code,
         province_code, district_code, commune_code
     """
-    with _connect() as con:
-        df = pd.read_sql_query(
-            f"SELECT {cols} FROM company_directors WHERE is_current = 1", con
-        )
+    df = _query(f"SELECT {cols} FROM company_directors WHERE is_current = 1")
     return df
 
 
@@ -56,11 +53,7 @@ def load_business_activities_current() -> pd.DataFrame:
         single_id, business_objective_code, business_objective_desc_kh,
         business_activity_code, business_activity_desc_kh
     """
-    with _connect() as con:
-        df = pd.read_sql_query(
-            f"SELECT {cols} FROM company_business_activities WHERE is_current = 1",
-            con,
-        )
+    df = _query(f"SELECT {cols} FROM company_business_activities WHERE is_current = 1")
     return df
 
 

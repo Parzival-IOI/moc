@@ -1,0 +1,29 @@
+# Serves the quarterly sync and registers it with the Prefect server from
+# ../prefect and stores data in ../postgres (start both first).
+name: moc
+
+services:
+  moc-sync:
+    build: .
+    image: moc-registry:latest
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MOC_DB_HOST: shared-postgres
+      MOC_DB_PORT: 5432
+      PREFECT_API_URL: http://prefect-server:4200/api
+      # Same "user:password" as PREFECT_AUTH_STRING on the server, if set.
+      PREFECT_API_AUTH_STRING: ${PREFECT_AUTH_STRING:-}
+    volumes:
+      - ./data:/app/data
+    networks:
+      - tunnelnet
+      - dbnet
+
+networks:
+  tunnelnet:
+    external: true
+  dbnet:
+    external: true

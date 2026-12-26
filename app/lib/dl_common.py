@@ -16,8 +16,14 @@ UNK_IDX = 1
 
 
 def get_device() -> torch.device:
-    if torch.backends.mps.is_available():
-        return torch.device("mps")
+    """CUDA if available; otherwise CPU.
+
+    MPS is deliberately not used even when available: benchmarked at ~12x
+    slower than CPU for these small char-BiLSTM models (908ms/batch vs
+    73ms/batch on a batch of 256 short strings) -- MPS's per-op dispatch
+    overhead dominates when the actual compute per op is this tiny, which is
+    a known characteristic of small RNN workloads on MPS.
+    """
     if torch.cuda.is_available():
         return torch.device("cuda")
     return torch.device("cpu")

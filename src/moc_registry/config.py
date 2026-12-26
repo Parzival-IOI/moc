@@ -28,8 +28,13 @@ _load_dotenv(PROJECT_ROOT / ".env")
 
 @dataclass(frozen=True)
 class Settings:
-    db_path: Path = field(
-        default_factory=lambda: PROJECT_ROOT / os.environ.get("MOC_DB_PATH", "data/moc.db")
+    # PostgreSQL (the shared server in ../postgres). The database and its
+    # owner share one name, as created by ../postgres/create-db.sh.
+    db_host: str = field(default_factory=lambda: os.environ.get("MOC_DB_HOST", "localhost"))
+    db_port: int = field(default_factory=lambda: int(os.environ.get("MOC_DB_PORT", "5432")))
+    db_name: str = field(default_factory=lambda: os.environ.get("MOC_DB_NAME", "moc"))
+    db_password: str = field(
+        default_factory=lambda: os.environ.get("MOC_DB_PASSWORD", ""), repr=False
     )
     log_path: Path = field(
         default_factory=lambda: PROJECT_ROOT / os.environ.get("MOC_LOG_PATH", "data/moc_registry.log")

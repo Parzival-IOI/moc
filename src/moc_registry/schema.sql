@@ -1,11 +1,9 @@
 -- Cambodia Ministry of Commerce business registration registry.
--- SQLite schema. See docs/api.md for the source API shapes this mirrors.
-
-PRAGMA foreign_keys = ON;
+-- PostgreSQL schema. See docs/api.md for the source API shapes this mirrors.
 
 -- One row per pipeline execution (the quarterly sync, or a manual run).
 CREATE TABLE IF NOT EXISTS fetch_runs (
-    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    id                  BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     started_at          TEXT NOT NULL,
     finished_at         TEXT,
     status              TEXT NOT NULL DEFAULT 'running', -- running | success | failed | partial
@@ -57,8 +55,8 @@ CREATE TABLE IF NOT EXISTS companies (
     street_number                   TEXT,
     postcode                         TEXT,
     foreign_address                   TEXT,
-    latitude                           REAL,
-    longitude                           REAL,
+    latitude                           DOUBLE PRECISION,
+    longitude                           DOUBLE PRECISION,
 
     contact_email                       TEXT,
     contact_phone                        TEXT,
@@ -91,9 +89,9 @@ CREATE INDEX IF NOT EXISTS idx_companies_detail_fetched ON companies(detail_fetc
 -- Append-only field-level change log. Written whenever an upsert detects a
 -- tracked field differs from the value already stored for that single_id.
 CREATE TABLE IF NOT EXISTS company_history (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     single_id     TEXT NOT NULL REFERENCES companies(single_id),
-    fetch_run_id  INTEGER REFERENCES fetch_runs(id),
+    fetch_run_id  BIGINT REFERENCES fetch_runs(id),
     field_name    TEXT NOT NULL,
     old_value     TEXT,
     new_value     TEXT,
@@ -107,7 +105,7 @@ CREATE INDEX IF NOT EXISTS idx_company_history_single_id ON company_history(sing
 -- (first_name_en, last_name_en, type_code). valid_to IS NULL / is_current=1
 -- marks the currently active roster.
 CREATE TABLE IF NOT EXISTS company_directors (
-    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    id                 BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     single_id           TEXT NOT NULL REFERENCES companies(single_id),
     first_name_en        TEXT,
     first_name_kh         TEXT,
@@ -128,14 +126,14 @@ CREATE TABLE IF NOT EXISTS company_directors (
     valid_from                           TEXT NOT NULL,
     valid_to                             TEXT,
     is_current                           INTEGER NOT NULL DEFAULT 1,
-    fetch_run_id                         INTEGER REFERENCES fetch_runs(id)
+    fetch_run_id                         BIGINT REFERENCES fetch_runs(id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_company_directors_single_id ON company_directors(single_id, is_current);
 
 -- SCD2-style history of a company's declared business activities.
 CREATE TABLE IF NOT EXISTS company_business_activities (
-    id                          INTEGER PRIMARY KEY AUTOINCREMENT,
+    id                          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     single_id                   TEXT NOT NULL REFERENCES companies(single_id),
     business_objective_code     TEXT,
     business_objective_desc_kh  TEXT,
@@ -144,7 +142,7 @@ CREATE TABLE IF NOT EXISTS company_business_activities (
     valid_from                  TEXT NOT NULL,
     valid_to                    TEXT,
     is_current                  INTEGER NOT NULL DEFAULT 1,
-    fetch_run_id                INTEGER REFERENCES fetch_runs(id)
+    fetch_run_id                BIGINT REFERENCES fetch_runs(id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_company_business_activities_single_id

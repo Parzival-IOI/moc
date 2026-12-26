@@ -1,15 +1,17 @@
 # moc-registry
 
 Pulls Cambodia's Ministry of Commerce business registration data (see
-`docs/api.md`) into a local SQLite database via a Prefect pipeline, and
+`docs/api.md`) into PostgreSQL (the shared server in `../postgres`) via a Prefect pipeline, and
 re-syncs it quarterly, tracking what changed between runs.
 
 ## Setup
 
 ```bash
 uv sync
-cp .env.example .env   # adjust MOC_* settings if needed
-uv run python -m moc_registry.db   # creates data/moc.db from schema.sql
+cp .env.example .env   # set MOC_DB_PASSWORD, adjust other MOC_* settings if needed
+docker network create dbnet                           # once
+(cd ../postgres && docker compose up -d && ./create-db.sh moc)   # same password
+uv run python -m moc_registry.db   # creates the tables from schema.sql
 ```
 
 ## Running a sync manually

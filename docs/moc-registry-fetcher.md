@@ -37,3 +37,5 @@ schedule, and resilient to partial/sparse API responses.
 - [[data-merge-strategy]] — why a quarterly re-scrape merges into existing
   data instead of overwriting it, and how that's enforced
 - [[api]] — the source API's endpoints and sample payloads (pre-existing note)
+
+> Database is now PostgreSQL, see [[postgres-migration]].
