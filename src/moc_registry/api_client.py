@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 
 from moc_registry.config import settings
+from moc_registry.contract import ContractError
 
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
@@ -92,9 +93,16 @@ class MocApiClient:
             try:
                 response = self._client.request(method, url, **kwargs)
                 response.raise_for_status()
-                return response.json()
+                try:
+                    return response.json()
+                except ValueError:
+                    raise ContractError(f"{method} {url}", ["response is not JSON"]) from None
             except httpx.HTTPStatusError as exc:
-                if exc.response.status_code not in RETRYABLE_STATUS_CODES:
+                status = exc.response.status_code
+                if status not in RETRYABLE_STATUS_CODES:
+                    # Moved, removed or newly protected endpoint. Other 5xx are outages.
+                    if status < 500:
+                        raise ContractError(f"{method} {url}", [f"HTTP {status}"]) from exc
                     raise
                 last_exc = exc
                 if attempt == self.max_retries:

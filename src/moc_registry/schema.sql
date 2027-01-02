@@ -1,12 +1,12 @@
 -- Cambodia Ministry of Commerce business registration registry.
 -- PostgreSQL schema. See docs/api.md for the source API shapes this mirrors.
 
--- One row per pipeline execution (the quarterly sync, or a manual run).
+-- One row per pipeline execution (a daily or quarterly sync).
 CREATE TABLE IF NOT EXISTS fetch_runs (
     id                  BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     started_at          TEXT NOT NULL,
     finished_at         TEXT,
-    status              TEXT NOT NULL DEFAULT 'running', -- running | success | failed | partial
+    status              TEXT NOT NULL DEFAULT 'running', -- running | success | failed | blocked
     params_json         TEXT,
     pages_fetched       INTEGER NOT NULL DEFAULT 0,
     companies_seen      INTEGER NOT NULL DEFAULT 0,
@@ -85,6 +85,10 @@ CREATE INDEX IF NOT EXISTS idx_companies_status ON companies(status);
 CREATE INDEX IF NOT EXISTS idx_companies_province_code ON companies(province_code);
 CREATE INDEX IF NOT EXISTS idx_companies_reg_date ON companies(reg_date);
 CREATE INDEX IF NOT EXISTS idx_companies_detail_fetched ON companies(detail_fetched, last_detail_synced_at);
+
+-- Columns added after the first release.
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS missing_since TEXT;
+ALTER TABLE fetch_runs ADD COLUMN IF NOT EXISTS register_totals TEXT;
 
 -- Append-only field-level change log. Written whenever an upsert detects a
 -- tracked field differs from the value already stored for that single_id.

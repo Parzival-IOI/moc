@@ -17,20 +17,42 @@ uv run python -m moc_registry.db   # creates the tables from schema.sql
 ## Running a sync manually
 
 ```bash
-uv run python -m moc_registry.flows
+uv run python -m moc_registry.flows daily       # recently registered companies
+uv run python -m moc_registry.flows quarterly   # everything
 ```
 
-This runs `quarterly_sync_flow`: it sweeps the search endpoint across a
-seed-term list (`MOC_SEARCH_PAGE_LIMIT` per page) to discover the full
-company roster, then fetches full detail (directors, business activities,
-contact, employee counts) for any company that's new or hasn't been
-detail-synced in `MOC_DETAIL_STALE_DAYS` (default 90).
+| | Daily | Quarterly |
+|---|---|---|
+| Searches | registered since 30 days before the last good run | every company |
+| Fetches detail for | companies that have none yet | every company found |
+| Marks disappeared companies | no | yes |
 
-Each run is recorded in `fetch_runs`, and any change to a tracked field
-(status, name, address, contact, employee counts) is logged to
-`company_history`. Directors and business activities are kept as
-slowly-changing-dimension history in `company_directors` /
-`company_business_activities` (`is_current = 1` = the active roster).
+Daily and quarterly runs never overlap: a daily run skips while another run is
+active. Detail already refreshed in the current quarter is skipped, so running
+a stopped quarterly sync again resumes it.
+
+Each run is recorded in `fetch_runs`, and changes to tracked fields are logged
+to `company_history`. Directors and business activities are kept as history in
+`company_directors` / `company_business_activities` (`is_current = 1` = now).
+
+### API change check
+
+Before each run, and on every response before it is written, the API is
+compared with the baseline in `src/moc_registry/contract.py`: fields and their
+types, core values, and whether the register, date and page parameters still
+work. On a difference the run stops, `fetch_runs.status` is `blocked` and a
+Telegram message names it. What was written before the difference stays.
+
+If the change is harmless (for example a new field), add it to `contract.py`
+and rebuild. If a register really did shrink by more than 2%, raise
+`MOC_MAX_TOTAL_DROP` for one run.
+
+### Disappeared companies
+
+After a complete quarterly sweep, a company that was not returned and whose
+detail page says "Company not found" gets `companies.missing_since`. Nothing is
+deleted, and the mark is cleared if the company reappears. If more than 1%
+look missing at once, nothing is marked and you get an alert.
 
 ### Rate limiting
 
@@ -47,7 +69,7 @@ vars in `.env` if you've confirmed the API tolerates more.
 
 ### Merging with previously-scraped data
 
-Every quarterly run merges into what's already on file rather than
+Every run merges into what's already on file rather than
 replacing it:
 
 - `companies` is upserted by `single_id` — existing rows are updated in
@@ -60,38 +82,30 @@ replacing it:
   or activity missing from the *this* run's list isn't deleted, its row is
   closed out (`is_current = 0`, `valid_to` set) so history is preserved;
   unchanged rows aren't touched at all.
-- A company that isn't re-discovered by a given run's search sweep (e.g. it
-  falls outside the seed-term coverage that run) simply keeps its last
-  known state — nothing is deleted on the theory that it's gone missing.
 
-### Telegram progress notifications
+### Telegram notifications
 
-Both `search_sync_flow` and `detail_sync_flow` send Telegram messages if
-`TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` are set in `.env` (skipped
-silently, never fails the flow, if either is unset):
+Sent if `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` are set in `.env`: the new
+companies after each daily run, start, progress (at most one per
+`MOC_NOTIFY_INTERVAL_SECONDS`) and completion of a quarterly run, and an alert
+when a run is blocked or fails. A failed notification never fails a run.
 
-- **`search_sync_flow`**: a config summary at start (seed terms, page
-  limit, rate limit); a summary each time a seed term finishes (that
-  term's total record count, new/updated/unchanged, an updated ETA for the
-  remaining terms); an hourly heartbeat in between if a single term takes
-  longer than that; and a final summary when the whole sweep completes.
-- **`detail_sync_flow`**: a start summary (how many companies are pending
-  detail); an hourly summary (processed/total, created/updated/unchanged/
-  errors, ETA); and a final completion summary.
-
-Notification cadence is `MOC_NOTIFY_INTERVAL_SECONDS` (default 3600 = 1h).
-
-## Scheduling the quarterly run
+## Scheduling
 
 ```bash
 uv run python -m moc_registry.deploy
 ```
 
-This calls `quarterly_sync_flow.serve(cron="0 0 1 1,4,7,10 *")` and blocks,
-executing the flow on that schedule. It talks to a Prefect server (local
-ephemeral by default, or `PREFECT_API_URL` if pointed at Prefect Cloud /
-a self-hosted server) — run it under a process supervisor (systemd, tmux,
-Docker, etc.) for it to actually fire on schedule unattended.
+Serves both schedules and blocks: daily at 01:00, and quarterly at 00:00 on
+1 January, April, July and October. With Docker: `docker compose up -d --build`.
+
+## Tests
+
+```bash
+MOC_TEST_DB_NAME=moc_test MOC_DB_PASSWORD=... uv run python -m unittest discover tests
+```
+
+Needs a PostgreSQL database and user of that name. Its tables are dropped.
 
 ## Database schema
 
@@ -107,13 +121,10 @@ See `src/moc_registry/schema.sql` for the full DDL.
 
 ## Notes / assumptions
 
-- The search endpoint (`POST /front/public/search/entity`) requires a
-  non-trivial `txt_search` and has no confirmed "list everything" query, so
-  the search sweep iterates a seed-term list (`search_seed_terms` in
-  `config.py`, default digits `0-9` — near-exhaustive on their own since
-  they match numeric `single_id` substrings; the `a-z` letter sweep was
-  dropped after confirming it found no new companies). If registry
-  coverage ever looks incomplete, widen this list.
+- The search endpoint is swept per register (`search_company_types` in
+  `config.py`) with an empty `txt_search`.
+- The date filter is `date_operator: GTE` with `start_date`. The API silently
+  ignores a date it cannot read, which is why results are checked.
 - The detail endpoint (`GET /front/public/search/{company_id}`) is called
   with the source Mongo `_id` (stored as `companies.source_id`), not
   `single_id` — confirmed against the live API.

@@ -39,3 +39,6 @@ schedule, and resilient to partial/sparse API responses.
 - [[api]] — the source API's endpoints and sample payloads (pre-existing note)
 
 > Database is now PostgreSQL, see [[postgres-migration]].
+
+- [[daily-sync-and-api-checks]] (2027-01-02): daily sync, API change check,
+  disappeared companies

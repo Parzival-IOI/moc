@@ -10,7 +10,7 @@ Two entry points mirror the two API endpoints:
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any
 
 import psycopg
@@ -162,6 +162,11 @@ def _upsert_company_row(
     values = _coalesce_with_existing(values, existing, skip_keys={raw_json_col})
 
     changed = False
+    if existing["missing_since"]:
+        _record_history(conn, single_id, fetch_run_id, "missing_since", existing["missing_since"], None)
+        values["missing_since"] = None
+        changed = True
+
     for field_name in TRACKED_COMPANY_FIELDS:
         if field_name not in values:
             continue
@@ -450,20 +455,65 @@ def finish_fetch_run(conn: psycopg.Connection, fetch_run_id: int, status: str, *
     )
 
 
-def companies_needing_detail(
-    conn: psycopg.Connection, stale_days: int, limit: int | None = None
+def new_companies_needing_detail(
+    conn: psycopg.Connection, registered_from: str
 ) -> list[tuple[str, str]]:
-    """Returns (single_id, source_id) pairs for companies whose detail has
-    never been fetched, or was fetched more than `stale_days` ago."""
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=stale_days)).isoformat(timespec="seconds")
-    query = (
+    """(single_id, source_id) of companies registered on or after
+    `registered_from` that have no detail yet."""
+    rows = conn.execute(
         "SELECT single_id, source_id FROM companies "
-        "WHERE detail_fetched = 0 OR last_detail_synced_at IS NULL OR last_detail_synced_at < %s "
-        "ORDER BY last_detail_synced_at IS NOT NULL, last_detail_synced_at"
-    )
-    params: list[Any] = [cutoff]
-    if limit:
-        query += " LIMIT %s"
-        params.append(limit)
-    rows = conn.execute(query, params).fetchall()
+        "WHERE detail_fetched = 0 AND missing_since IS NULL AND reg_date >= %s "
+        "ORDER BY reg_date",
+        (registered_from,),
+    ).fetchall()
     return [(row["single_id"], row["source_id"]) for row in rows]
+
+
+def seen_companies_needing_detail(
+    conn: psycopg.Connection, seen_since: str, synced_before: str
+) -> list[tuple[str, str]]:
+    """(single_id, source_id) of companies found by a sweep whose detail is
+    absent or older than `synced_before`."""
+    rows = conn.execute(
+        "SELECT single_id, source_id FROM companies "
+        "WHERE last_seen_at >= %s AND missing_since IS NULL "
+        "AND (detail_fetched = 0 OR last_detail_synced_at IS NULL OR last_detail_synced_at < %s) "
+        "ORDER BY last_detail_synced_at IS NOT NULL, last_detail_synced_at",
+        (seen_since, synced_before),
+    ).fetchall()
+    return [(row["single_id"], row["source_id"]) for row in rows]
+
+
+def companies_not_seen_since(
+    conn: psycopg.Connection, seen_since: str, company_types: tuple[str, ...]
+) -> list[tuple[str, str]]:
+    """(single_id, source_id) of companies in the swept registers that the
+    sweep did not return and that are not already marked missing."""
+    rows = conn.execute(
+        "SELECT single_id, source_id FROM companies "
+        "WHERE last_seen_at < %s AND missing_since IS NULL AND type_parent_code = ANY(%s)",
+        (seen_since, list(company_types)),
+    ).fetchall()
+    return [(row["single_id"], row["source_id"]) for row in rows]
+
+
+def count_companies(conn: psycopg.Connection) -> int:
+    return conn.execute("SELECT count(*) AS n FROM companies").fetchone()["n"]
+
+
+def mark_missing(conn: psycopg.Connection, single_id: str, fetch_run_id: int) -> None:
+    now = _iso_now()
+    conn.execute(
+        "UPDATE companies SET missing_since = %s, last_changed_at = %s, updated_at = %s "
+        "WHERE single_id = %s",
+        (now, now, now, single_id),
+    )
+    _record_history(conn, single_id, fetch_run_id, "missing_since", None, now)
+
+
+def last_successful_run(conn: psycopg.Connection) -> dict[str, Any] | None:
+    """The newest successful run that recorded register totals."""
+    return conn.execute(
+        "SELECT started_at, register_totals FROM fetch_runs "
+        "WHERE status = 'success' AND register_totals IS NOT NULL ORDER BY id DESC LIMIT 1"
+    ).fetchone()

@@ -62,8 +62,18 @@ class Settings:
     search_page_limit: int = field(
         default_factory=lambda: int(os.environ.get("MOC_SEARCH_PAGE_LIMIT", "50"))
     )
-    detail_stale_days: int = field(
-        default_factory=lambda: int(os.environ.get("MOC_DETAIL_STALE_DAYS", "90"))
+    # The daily sync re-asks for registrations this many days before the last
+    # successful run, because a company can be approved with an earlier date.
+    daily_lookback_days: int = field(
+        default_factory=lambda: int(os.environ.get("MOC_DAILY_LOOKBACK_DAYS", "30"))
+    )
+    # Block the run if a register's total falls by more than this fraction.
+    max_total_drop: float = field(
+        default_factory=lambda: float(os.environ.get("MOC_MAX_TOTAL_DROP", "0.02"))
+    )
+    # Mark nothing as missing if more than this fraction disappears at once.
+    max_missing_fraction: float = field(
+        default_factory=lambda: float(os.environ.get("MOC_MAX_MISSING_FRACTION", "0.01"))
     )
     # Register (company_type) codes swept with an empty `txt_search` to
     # discover the full company roster. Confirmed against the live API
@@ -78,7 +88,7 @@ class Settings:
     search_company_types: tuple[str, ...] = field(
         default_factory=lambda: ("INCORP", "SOLE_PROP", "GENE_PARNER", "FORIEGN")
     )
-    user_agent: str = "moc-registry-fetcher/0.1 (+quarterly business registration sync)"
+    user_agent: str = "moc-registry-fetcher/0.1 (+business registration sync)"
 
     # How often (seconds) long-running flows send a Telegram progress
     # summary. Default 1 hour.
