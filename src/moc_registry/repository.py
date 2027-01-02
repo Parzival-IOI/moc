@@ -462,8 +462,8 @@ def new_companies_needing_detail(
     `registered_from` that have no detail yet."""
     rows = conn.execute(
         "SELECT single_id, source_id FROM companies "
-        "WHERE detail_fetched = 0 AND missing_since IS NULL AND reg_date >= %s "
-        "ORDER BY reg_date",
+        "WHERE source_id IS NOT NULL AND detail_fetched = 0 AND missing_since IS NULL "
+        "AND reg_date >= %s ORDER BY reg_date",
         (registered_from,),
     ).fetchall()
     return [(row["single_id"], row["source_id"]) for row in rows]
@@ -476,7 +476,7 @@ def seen_companies_needing_detail(
     absent or older than `synced_before`."""
     rows = conn.execute(
         "SELECT single_id, source_id FROM companies "
-        "WHERE last_seen_at >= %s AND missing_since IS NULL "
+        "WHERE source_id IS NOT NULL AND last_seen_at >= %s AND missing_since IS NULL "
         "AND (detail_fetched = 0 OR last_detail_synced_at IS NULL OR last_detail_synced_at < %s) "
         "ORDER BY last_detail_synced_at IS NOT NULL, last_detail_synced_at",
         (seen_since, synced_before),

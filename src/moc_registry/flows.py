@@ -10,13 +10,13 @@ from __future__ import annotations
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from html import escape
 from typing import Any, Callable, Iterator
 
 from prefect import flow, get_run_logger, task
-from prefect.task_runners import ThreadPoolTaskRunner
 
 from moc_registry import contract, repository
 from moc_registry.api_client import MocApiClient
@@ -25,11 +25,11 @@ from moc_registry.contract import ContractError
 from moc_registry.db import connect, get_connection, init_db
 from moc_registry.notify import format_duration, send_telegram_message
 
-# Detail requests are submitted in batches so that a blocked run stops within
-# one batch instead of finishing everything already queued.
-DETAIL_BATCH = 50
 # PostgreSQL advisory lock held for the length of a run.
 RUN_LOCK_ID = 0x6D6F63
+# Stop the detail sync after this many batches in a row with no success at all:
+# by then the API or the database is down, not a few records broken.
+MAX_FAILED_BATCHES = 3
 
 
 @task(retries=2, retry_delay_seconds=15, tags=["moc-api"])
@@ -61,10 +61,48 @@ def fetch_company_detail(source_id: str) -> dict[str, Any]:
         return client.get_company_detail(source_id)
 
 
-@task
-def upsert_company_detail_result(payload: dict[str, Any], fetch_run_id: int) -> str:
-    with get_connection() as conn:
-        return repository.upsert_company_detail(conn, payload["data"], fetch_run_id)
+@task(tags=["moc-api"], task_run_name="details {batch_number}")
+def sync_detail_batch(
+    batch: list[tuple[str, str]], batch_number: int, fetch_run_id: int
+) -> dict[str, int]:
+    """Fetches and stores the detail of one batch of (single_id, source_id)
+    pairs. One Prefect task per batch rather than per company: tracking tens
+    of thousands of tiny tasks costs far more than the work itself. HTTP
+    retries happen inside MocApiClient; a company that still fails is counted
+    and stays pending for the next run. A changed API stops the batch, keeping
+    what was stored before it."""
+    logger = get_run_logger()
+    counts = {"created": 0, "updated": 0, "unchanged": 0, "errors": 0}
+    with (
+        MocApiClient() as client,
+        ThreadPoolExecutor(max_workers=settings.concurrency) as pool,
+        get_connection() as conn,
+    ):
+        futures = [
+            (single_id, source_id, pool.submit(client.get_company_detail, source_id))
+            for single_id, source_id in batch
+        ]
+        for single_id, source_id, future in futures:
+            try:
+                payload = future.result()
+                if contract.is_not_found(payload):
+                    logger.warning("%s is listed but has no detail page", single_id)
+                    counts["errors"] += 1
+                    continue
+                contract.check_detail(payload, source_id=source_id)
+                # A savepoint, so one bad record doesn't undo the whole batch.
+                with conn.transaction():
+                    result = repository.upsert_company_detail(conn, payload["data"], fetch_run_id)
+            except ContractError:
+                pool.shutdown(wait=False, cancel_futures=True)
+                conn.commit()
+                raise
+            except Exception:
+                logger.exception("detail sync failed for %s", single_id)
+                counts["errors"] += 1
+            else:
+                counts[result] += 1
+    return counts
 
 
 def _progress_notifier() -> Callable[[str], None]:
@@ -81,9 +119,12 @@ def _progress_notifier() -> Callable[[str], None]:
 
 
 @flow(name="moc-search-sync")
-def search_sync_flow(fetch_run_id: int, start_date: str | None = None) -> dict[str, Any]:
+def search_sync_flow(
+    fetch_run_id: int, start_date: str | None = None, max_pages: int | None = None
+) -> dict[str, Any]:
     """Pages through every register, optionally only companies registered on
-    or after `start_date`. Each page is validated before it is written."""
+    or after `start_date`. Each page is validated before it is written.
+    `max_pages` caps the pages per register, for test runs."""
     logger = get_run_logger()
     totals: dict[str, Any] = {
         "created": 0, "updated": 0, "unchanged": 0, "pages": 0, "new_names": [], "incomplete": [],
@@ -121,13 +162,13 @@ def search_sync_flow(fetch_run_id: int, start_date: str | None = None) -> dict[s
                 f"{company_type}: <code>{len(seen)}</code>/<code>{total}</code>, "
                 f"new so far: <code>{totals['created']}</code>"
             )
-            if page * settings.search_page_limit >= total:
+            if page * settings.search_page_limit >= total or (max_pages and page >= max_pages):
                 break
             page += 1
 
         # The register can change slightly while it is being paged.
         expected = min(reported[0], reported[-1])
-        if len(seen) < expected - max(2, expected // 1000):
+        if not max_pages and len(seen) < expected - max(2, expected // 1000):
             totals["incomplete"].append(f"{company_type} {len(seen)}/{expected}")
 
     logger.info(
@@ -137,41 +178,29 @@ def search_sync_flow(fetch_run_id: int, start_date: str | None = None) -> dict[s
     return totals
 
 
-@flow(name="moc-detail-sync", task_runner=ThreadPoolTaskRunner(max_workers=settings.concurrency))  # type: ignore[arg-type]
+@flow(name="moc-detail-sync")
 def detail_sync_flow(fetch_run_id: int, pending: list[tuple[str, str]]) -> dict[str, int]:
-    """Fetches full detail for the given (single_id, source_id) pairs.
-    Requests run concurrently; writes are applied one at a time."""
+    """Fetches full detail for the given (single_id, source_id) pairs, in
+    batches of MOC_DETAIL_BATCH_SIZE. Each batch is committed when it finishes,
+    so an interrupted run resumes where it stopped."""
     logger = get_run_logger()
     totals = {"created": 0, "updated": 0, "unchanged": 0, "errors": 0}
     notify = _progress_notifier()
     run_start = time.monotonic()
-    pending = [(single_id, source_id) for single_id, source_id in pending if source_id]
 
-    for offset in range(0, len(pending), DETAIL_BATCH):
-        batch = pending[offset : offset + DETAIL_BATCH]
-        futures = [(s, i, fetch_company_detail.submit(i)) for s, i in batch]
-        failed = 0
-        for single_id, source_id, future in futures:
-            try:
-                payload = future.result()
-            except ContractError:
-                raise
-            except Exception:
-                logger.exception("detail fetch failed for %s", single_id)
-                failed += 1
-                continue
-            if contract.is_not_found(payload):
-                logger.warning("%s is listed but has no detail page", single_id)
-                failed += 1
-                continue
-            contract.check_detail(payload, source_id=source_id)
-            totals[upsert_company_detail_result(payload, fetch_run_id)] += 1
-
-        totals["errors"] += failed
-        if len(batch) >= 10 and failed == len(batch):
-            raise RuntimeError(f"all {failed} detail requests in a batch failed")
+    size = settings.detail_batch_size
+    failed_batches = 0
+    for offset in range(0, len(pending), size):
+        batch = pending[offset : offset + size]
+        counts = sync_detail_batch(batch, offset // size + 1, fetch_run_id)
+        for key, count in counts.items():
+            totals[key] += count
+        failed_batches = failed_batches + 1 if counts["errors"] == len(batch) else 0
+        if failed_batches >= MAX_FAILED_BATCHES:
+            raise RuntimeError(f"{failed_batches} batches in a row failed completely; stopping")
 
         done = offset + len(batch)
+        logger.info("detail %d/%d: %s", done, len(pending), totals)
         elapsed = time.monotonic() - run_start
         notify(
             "⏱ <b>detail progress</b>\n"
@@ -236,13 +265,13 @@ def _preflight() -> dict[str, int]:
 
 
 @contextmanager
-def _fetch_run(mode: str) -> Iterator[tuple[int, dict[str, Any] | None, dict[str, Any]]]:
+def _fetch_run(mode: str, **params: Any) -> Iterator[tuple[int, dict[str, Any] | None, dict[str, Any]]]:
     """Records a run in fetch_runs, after checking the API. Yields the run id,
     the previous successful run, and a dict of counters to fill in."""
     logger = get_run_logger()
     with get_connection() as conn:
         previous = repository.last_successful_run(conn)
-        fetch_run_id = repository.start_fetch_run(conn, {"mode": mode})
+        fetch_run_id = repository.start_fetch_run(conn, {"mode": mode, **params})
     counters: dict[str, Any] = {}
 
     def finish(status: str, **extra: Any) -> None:
@@ -326,13 +355,16 @@ def daily_sync_flow() -> None:
 
 
 @flow(name="moc-quarterly-sync")
-def quarterly_sync_flow() -> None:
+def quarterly_sync_flow(detail_limit: int | None = None, search_max_pages: int | None = None) -> None:
     """Sweeps everything, refreshes detail and marks disappeared companies.
     Detail already refreshed this quarter is skipped, so a stopped run resumes
-    where it left off."""
+    where it left off. For a small test run, set detail_limit (companies) and
+    search_max_pages (pages per register); the latter marks nothing missing."""
     init_db()
     with _run_lock(wait=True):
-        with _fetch_run("quarterly") as (fetch_run_id, _previous, counters):
+        with _fetch_run(
+            "quarterly", detail_limit=detail_limit, search_max_pages=search_max_pages
+        ) as (fetch_run_id, _previous, counters):
             run_start = time.monotonic()
             now = datetime.now(timezone.utc)
             seen_since = now.isoformat(timespec="seconds")
@@ -343,13 +375,19 @@ def quarterly_sync_flow() -> None:
                 f"\U0001f50d <b>quarterly sync started</b> (run <code>{fetch_run_id}</code>)"
             )
 
-            search = search_sync_flow(fetch_run_id)
+            search = search_sync_flow(fetch_run_id, max_pages=search_max_pages)
             if search["incomplete"]:
                 raise RuntimeError(f"incomplete sweep: {', '.join(search['incomplete'])}")
-            missing = _mark_disappeared(fetch_run_id, seen_since)
+            if search_max_pages:
+                # A partial sweep says nothing about the companies it skipped, and
+                # without totals it is not used as the last good run.
+                missing = 0
+                del counters["register_totals"]
+            else:
+                missing = _mark_disappeared(fetch_run_id, seen_since)
             with get_connection() as conn:
                 pending = repository.seen_companies_needing_detail(conn, seen_since, quarter_start)
-            detail = detail_sync_flow(fetch_run_id, pending)
+            detail = detail_sync_flow(fetch_run_id, pending[:detail_limit])
             counters.update(_search_counters(search, detail))
 
             send_telegram_message(

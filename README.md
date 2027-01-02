@@ -35,6 +35,15 @@ Each run is recorded in `fetch_runs`, and changes to tracked fields are logged
 to `company_history`. Directors and business activities are kept as history in
 `company_directors` / `company_business_activities` (`is_current = 1` = now).
 
+Details are fetched in batches (`MOC_DETAIL_BATCH_SIZE`, default 50). Each
+batch is one Prefect task and is saved when it finishes, so a stopped run
+continues with the remaining companies next time. If three batches in a row
+fail completely, the run stops.
+
+For a small test run, start `moc-quarterly-sync` from the Prefect UI ("Custom
+run") with `detail_limit` = 20 and `search_max_pages` = 1.
+A run with `search_max_pages` marks nothing as disappeared.
+
 ### API change check
 
 Before each run, and on every response before it is written, the API is
@@ -96,8 +105,12 @@ when a run is blocked or fails. A failed notification never fails a run.
 uv run python -m moc_registry.deploy
 ```
 
-Serves both schedules and blocks: daily at 01:00, and quarterly at 00:00 on
-1 January, April, July and October. With Docker: `docker compose up -d --build`.
+This registers both schedules (UTC) in the `moc-pool` work pool, creating the
+pool if needed, and then runs that pool's worker, which executes them: daily at
+01:00, and quarterly at 00:00 on 1 January, April, July and October. To pause
+them, pause the pool: a paused schedule is switched back on when the container
+restarts. It needs a Prefect server (`PREFECT_API_URL`) and must keep running.
+With Docker: `docker compose up -d --build`.
 
 ## Tests
 

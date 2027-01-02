@@ -75,6 +75,10 @@ class Settings:
     max_missing_fraction: float = field(
         default_factory=lambda: float(os.environ.get("MOC_MAX_MISSING_FRACTION", "0.01"))
     )
+    # Companies per Prefect task, and per database commit, in the detail sync.
+    detail_batch_size: int = field(
+        default_factory=lambda: max(1, int(os.environ.get("MOC_DETAIL_BATCH_SIZE", "50")))
+    )
     # Register (company_type) codes swept with an empty `txt_search` to
     # discover the full company roster. Confirmed against the live API
     # that company_type + empty txt_search paginates cleanly through the
